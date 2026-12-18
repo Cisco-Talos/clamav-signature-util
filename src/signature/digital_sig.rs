@@ -32,6 +32,27 @@ pub enum DigitalSig {
     Pkcs7(Pkcs7),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DigitalSigFormat {
+    Pkcs7Pem,
+}
+
+impl DigitalSig {
+    #[must_use]
+    pub fn format(&self) -> DigitalSigFormat {
+        match self {
+            Self::Pkcs7(_) => DigitalSigFormat::Pkcs7Pem,
+        }
+    }
+
+    #[must_use]
+    pub fn pkcs7(&self) -> &Pkcs7 {
+        match self {
+            Self::Pkcs7(pkcs7) => pkcs7,
+        }
+    }
+}
+
 // Pkcs7 does not implement Debug, so we have to implement it ourselves
 impl std::fmt::Debug for DigitalSig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,7 +89,19 @@ impl std::fmt::Debug for DigitalSig {
 }
 
 impl Signature for DigitalSig {
-    fn name(&self) -> &str {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut SigBytes,
+        sigmeta: &SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        let range = sigmeta.f_level.as_ref();
+        let min = range
+            .and_then(crate::util::Range::start)
+            .unwrap_or_else(|| Feature::DigitalSignaturePkcs7Pem.min_flevel());
+        self.append_record(bytes, min, range.and_then(crate::util::Range::max))
+    }
+
+    fn name(&self) -> &'static str {
         "Digital Signature"
     }
 }
@@ -84,15 +117,21 @@ impl AppendSigBytes for DigitalSig {
     /// - signature_format is the format of the signature
     /// - signature_bytes is the signature itself
     fn append_sigbytes(&self, sb: &mut SigBytes) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_record(sb, Feature::DigitalSignaturePkcs7Pem.min_flevel(), None)
+    }
+}
+
+impl DigitalSig {
+    fn append_record(
+        &self,
+        sb: &mut SigBytes,
+        min: u32,
+        max: Option<u32>,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
         match &self {
             DigitalSig::Pkcs7(pkcs7) => {
-                // write out the flevel_min and flevel_max
-                sb.write_all(
-                    format!("{}::", Feature::DigitalSignaturePkcs7Pem.min_flevel()).as_bytes(),
-                )?;
-
-                // write out the signature format
-                sb.write_all(b"pkcs7-pem:")?;
+                let max = max.map_or_else(String::new, |max| max.to_string());
+                sb.write_all(format!("{min}:{max}:pkcs7-pem:").as_bytes())?;
 
                 // write out the base64 encoded bit of the PEM encoded PKCS#7 signature as the signature bytes
                 let pem = pkcs7
@@ -163,7 +202,7 @@ impl FromSigBytes for DigitalSig {
             return Err(FromSigBytesParseError::MissingField(
                 "max_flevel".to_string(),
             ));
-        };
+        }
 
         // parse the signature format
         let signature_format = fields

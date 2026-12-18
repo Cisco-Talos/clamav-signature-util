@@ -54,7 +54,7 @@ impl SigBytes {
 
 impl std::fmt::Debug for SigBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let raw = format!("{}", &self);
+        let raw = format!("{self}");
         write!(f, "{raw:?}")
     }
 }

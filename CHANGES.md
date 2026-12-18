@@ -8,6 +8,32 @@
 > - Fixed: 🐛
 > - Security: 🛡
 
+## Version 2.0.0
+
+➕Expose typed, borrowed accessors for parsed signature data used by downstream Rust loaders, including body patterns, logical expressions and target descriptors, PCRE subsignatures, byte comparisons, CDB metadata, file-type magic, PE hashes, phishing signatures, digital signatures, and fuzzy-image subsignatures.
+
+➕Add support for `.fp` and `.sfp` false-positive file-hash signatures and `.imp` PE import-hash signatures.
+
+➕Add reusable ClamAV-compatible PKCS#7 detached signing and verification helpers.
+
+➕Parse YARA-compatible negated hex body-signature tokens, requiring flevel 240 (ClamAV 1.6.0).
+
+➕Expand parsing for tested records from ClamAV `daily` and `main`, including wildcard-heavy body patterns, open-ended ranges, alternative-string anchors, target-only descriptors, and PCRE fields containing semicolons or inner slashes.
+
+🌌Add the default-on `codesign` feature so parser-only consumers can disable the OpenSSL dependency with `default-features = false`.
+
+🌌Move unsupported-signature diagnostics out of library parsing paths so library consumers receive structured errors and the CLI owns user-facing messages.
+
+🌌Add PE import-hash and false-positive-hash feature metadata. Accept MD5, SHA-1, and SHA-256 `.imp` digests and infer FLEVEL 90 when the record omits MinFL. Use `Signature::to_sigbytes_with_meta` to render database records with their FLEVEL bounds.
+
+🌌The public `SigType`, `Feature`, `Pattern`, `MatchByte`, and `SigValidationError` enums have new variants.
+
+🐛Return structured errors for malformed body tokens and logical expression syntax. Bound logical signature tokenization and enforce ClamAV’s 64-subsig limit.
+
+🐛Fix byte-compare text lengths, negative hexadecimal comparisons, raw-binary extraction semantics, logical-expression modifier scope and round trips, PCRE field tokenization, CDB field ambiguity, FTM direct-memory round trips, and PE/hash FLEVEL validation.
+
+🛡Allow inspection of MD5 and SHA-1 false-positive hashes and reject them during validation to prevent unsafe publication. Maintain the wildcard-size alerting-hash FLEVEL policy.
+
 ## Version 1.2.6
 
 ➕Support for Logical Signature Fuzzy Image Hash (`fuzzy_img#`) subsignatures.

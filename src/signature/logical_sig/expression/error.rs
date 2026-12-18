@@ -38,6 +38,18 @@ pub enum Parse {
     #[error("unexpected operator at {0}")]
     UnexpectedOperator(Position),
 
+    #[error("expected a subsignature index or group at {0}")]
+    ExpectedOperand(Position),
+
+    #[error("subsignature index exceeds the engine limit at {0}")]
+    SubSigIndexOverflow(Position),
+
+    #[error("logical expression nesting limit exceeded at {0}")]
+    NestingLimit(Position),
+
+    #[error("unclosed group in logical expression")]
+    UnclosedGroup,
+
     #[error("modifier value specified at {0} is too large")]
     ModifierMatchValueOverflow(Position),
 

@@ -54,6 +54,16 @@ pub trait Element: fmt::Display + fmt::Debug {
 
     /// Set the modifier for this element
     fn set_modifier(&mut self, op: Option<Modifier>);
+
+    /// Return this element as a grouped expression when applicable.
+    fn as_expr(&self) -> Option<&Expr> {
+        None
+    }
+
+    /// Return this element as a subsignature index when applicable.
+    fn as_sig_index(&self) -> Option<&SigIndex> {
+        None
+    }
 }
 
 /// An element's relationship to the prior element within the same expression.
@@ -71,7 +81,7 @@ pub enum Operation {
 /// signature.
 pub struct SigIndex {
     operation: Option<Operation>,
-    sig_index: u8,
+    index: u8,
     modifier: Option<Modifier>,
 }
 
@@ -89,6 +99,45 @@ pub struct Modifier {
     pub match_req: ModifierValue,
     /// Minimum number of unique matches
     pub match_uniq: Option<ModifierValue>,
+}
+
+impl Expr {
+    #[must_use]
+    pub fn depth(&self) -> u8 {
+        self.depth
+    }
+
+    #[must_use]
+    pub fn elements(&self) -> &[Box<dyn Element>] {
+        &self.elements
+    }
+
+    #[must_use]
+    pub fn operation(&self) -> Option<Operation> {
+        self.operation
+    }
+
+    #[must_use]
+    pub fn modifier(&self) -> Option<Modifier> {
+        self.modifier
+    }
+}
+
+impl SigIndex {
+    #[must_use]
+    pub fn sig_index(&self) -> u8 {
+        self.index
+    }
+
+    #[must_use]
+    pub fn operation(&self) -> Option<Operation> {
+        self.operation
+    }
+
+    #[must_use]
+    pub fn modifier(&self) -> Option<Modifier> {
+        self.modifier
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,6 +190,10 @@ impl Element for Expr {
 
     fn set_modifier(&mut self, modifier: Option<Modifier>) {
         self.modifier = modifier;
+    }
+
+    fn as_expr(&self) -> Option<&Expr> {
+        Some(self)
     }
 }
 
@@ -219,7 +272,7 @@ impl fmt::Display for SigIndex {
         if let Some(op) = self.operation() {
             write!(f, "{op}")?;
         }
-        write!(f, "{}", self.sig_index)?;
+        write!(f, "{}", self.index)?;
         if let Some(modifier) = &self.modifier {
             write!(f, "{}{}", modifier.mod_op, modifier.match_req)?;
             if let Some(match_uniq) = modifier.match_uniq {
@@ -246,6 +299,10 @@ impl Element for SigIndex {
     fn set_modifier(&mut self, modifier: Option<Modifier>) {
         self.modifier = modifier;
     }
+
+    fn as_sig_index(&self) -> Option<&SigIndex> {
+        Some(self)
+    }
 }
 
 /*********************************************************************
@@ -256,208 +313,263 @@ impl TryFrom<&[u8]> for Box<dyn Element> {
     type Error = error::Parse;
 
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        let mut bytes = value.iter().copied().enumerate();
-        parse_element(&mut bytes, 0)
+        let mut parser = ExpressionParser {
+            bytes: value,
+            pos: 0,
+        };
+        parser.group(0)
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn parse_element<B>(byte_stream: &mut B, depth: u8) -> Result<Box<dyn Element>, error::Parse>
-where
-    B: Iterator<Item = (usize, u8)> + Clone,
-{
-    #[derive(Debug)]
-    enum State {
-        // Next item should be a signature index or an expression
-        Initial,
-        // Found modifier operator, reading required matches
-        ModReq,
-        // Found the comma in the modifier
-        ModUniq,
-        // Found something that indicated the end of a modifier
-        ApplyModifier,
+// Bound both parsing recursion and subsequent traversal of the expression tree.
+const MAX_GROUP_DEPTH: u8 = 64;
+
+struct ExpressionParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl ExpressionParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
     }
 
-    let mut state = State::Initial;
-    let mut sig_id = None;
-    let mut operation = None;
-    let mut mod_op = None;
-    let mut match_req: Option<ModifierValue> = None;
-    let mut match_uniq: Option<ModifierValue> = None;
-    let mut elements = vec![];
-    let mut modifier = None;
-    let mut modval_pos = None;
-
-    'handle_stream: loop {
-        let b = byte_stream.next();
-        'handle_byte: loop {
-            match state {
-                State::Initial => match b {
-                    Some((_, b'(')) => {
-                        let mut element = parse_element(byte_stream, depth + 1)?;
-                        // Apply the prior operation (if any)
-                        element.set_operation(operation.take());
-                        elements.push(element);
-                    }
-                    Some((_, b')')) => {
-                        if depth > 0 {
-                            break 'handle_stream;
-                        }
-                        // FIXME: panic?
-                        panic!("unmatched closing paren found");
-                    }
-                    // next digit
-                    Some((_, b)) if b.is_ascii_digit() => {
-                        sig_id = Some((b - b'0') + sig_id.unwrap_or_default() * 10);
-                    }
-                    // everything else
-                    Some((pos, op)) if b.is_some() => {
-                        if sig_id.is_some() {
-                            let expr = Box::new(SigIndex {
-                                operation: operation.take(),
-                                sig_index: sig_id.take().unwrap(),
-                                modifier: modifier.take(),
-                            });
-                            elements.push(expr);
-                        }
-                        if let Ok(this_op) = Operation::try_from(op) {
-                            // No double-character operators are supported
-                            if operation.is_some() {
-                                return Err(error::Parse::UnexpectedOperator(pos.into()));
-                            }
-                            operation = Some(this_op);
-                        } else if let Ok(this_modop) = ModOp::try_from(op) {
-                            mod_op = Some(this_modop);
-                            state = State::ModReq;
-                            modval_pos = None;
-                        } else {
-                            return Err(error::Parse::InvalidCharacter(pos.into(), op.into()));
-                        }
-                    }
-                    None => break 'handle_stream,
-                    _ => unreachable!(),
-                },
-                State::ModReq => match b {
-                    Some((pos, b)) if b.is_ascii_digit() => {
-                        let start_pos = if let Some(pos) = modval_pos {
-                            pos
-                        } else {
-                            modval_pos = Some(pos);
-                            pos
-                        };
-                        match_req = Some(
-                            ((b - b'0') as ModifierValue)
-                                .checked_add(
-                                    match_req.unwrap_or_default().checked_mul(10).ok_or_else(
-                                        || {
-                                            error::Parse::ModifierMatchValueOverflow(
-                                                (start_pos..=pos).into(),
-                                            )
-                                        },
-                                    )?,
-                                )
-                                .ok_or_else(|| {
-                                    error::Parse::ModifierMatchValueOverflow(
-                                        (start_pos..=pos).into(),
-                                    )
-                                })?,
-                        );
-                    }
-                    Some((_, b',')) => state = State::ModUniq,
-                    _ => {
-                        state = State::ApplyModifier;
-                        continue 'handle_byte;
-                    }
-                },
-                State::ModUniq => match b {
-                    Some((pos, b)) if b.is_ascii_digit() => {
-                        let start_pos = if let Some(pos) = modval_pos {
-                            pos
-                        } else {
-                            modval_pos = Some(pos);
-                            pos
-                        };
-                        match_uniq = Some(
-                            ((b - b'0') as ModifierValue)
-                                .checked_add(
-                                    match_uniq.unwrap_or_default().checked_mul(10).ok_or_else(
-                                        || {
-                                            error::Parse::ModifierMatchValueOverflow(
-                                                (start_pos..=pos).into(),
-                                            )
-                                        },
-                                    )?,
-                                )
-                                .ok_or_else(|| {
-                                    error::Parse::ModifierMatchValueOverflow(
-                                        (start_pos..=pos).into(),
-                                    )
-                                })?,
-                        );
-                    }
-                    pos_and_byte => {
-                        if match_uniq.is_none() {
-                            return Err(error::Parse::ModifierMatchUniqMissing(
-                                pos_and_byte.into(),
-                            ));
-                        }
-                        state = State::ApplyModifier;
-                        continue 'handle_byte;
-                    }
-                },
-                State::ApplyModifier => {
-                    assert!(modifier.is_none(), "Already had a modifier!");
-                    if match_req.is_none() {
-                        return Err(error::Parse::ModifierMatchReqMissing(b.into()));
-                    }
-                    let this_modifier = Some(Modifier {
-                        mod_op: mod_op.take().unwrap(),
-                        match_req: match_req.take().unwrap(),
-                        match_uniq: match_uniq.take(),
-                    });
-                    // Modifier applies to prior element if still within the stream, or to the outer expression if not
-                    if b.is_some() {
-                        if let Some(element) = elements.last_mut() {
-                            // eprintln!("Applying modifier to last element ({:?}", &element);
-                            element.set_modifier(this_modifier);
-                            // eprintln!("Applied modifier to last element  ({:?}", &element);
-                        } else {
-                            panic!("Modifier with no prior expression");
-                        }
-                    } else {
-                        // eprintln!("Apply modifier to this expression (saving for later)");
-                        modifier = this_modifier;
-                    }
-                    state = State::Initial;
-                    continue 'handle_byte;
-                }
-            }
-
-            break;
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.pos += 1;
         }
     }
 
-    if let Some(sig_id) = sig_id {
-        let expr = Box::new(SigIndex {
-            operation: operation.take(),
-            sig_index: sig_id,
-            // modifier: modifier.take(),
-            modifier: None,
-        });
-        // eprintln!("Push final expr = {:?}", expr);
-        elements.push(expr);
+    fn position(&self) -> error::Position {
+        self.peek()
+            .map_or(error::Position::End, |_| self.pos.into())
     }
 
-    Ok(Box::new(Expr {
-        depth,
-        operation,
-        elements,
-        modifier,
-    }))
+    fn number(&mut self) -> Result<Option<usize>, error::Parse> {
+        let start = self.pos;
+        let mut value = 0_usize;
+        while let Some(byte @ b'0'..=b'9') = self.peek() {
+            value = value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(usize::from(byte - b'0')))
+                .ok_or_else(|| {
+                    error::Parse::ModifierMatchValueOverflow((start..=self.pos).into())
+                })?;
+            self.pos += 1;
+        }
+        Ok((self.pos > start).then_some(value))
+    }
+
+    fn operand(&mut self, depth: u8) -> Result<Box<dyn Element>, error::Parse> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'(') => {
+                if depth == MAX_GROUP_DEPTH {
+                    return Err(error::Parse::NestingLimit(self.position()));
+                }
+                self.pos += 1;
+                self.group(depth + 1)
+            }
+            Some(byte @ b'0'..=b'9') => {
+                let position = self.position();
+                let mut index = byte - b'0';
+                self.pos += 1;
+                while let Some(byte @ b'0'..=b'9') = self.peek() {
+                    index = index
+                        .checked_mul(10)
+                        .and_then(|index| index.checked_add(byte - b'0'))
+                        .ok_or_else(|| error::Parse::SubSigIndexOverflow(self.position()))?;
+                    self.pos += 1;
+                }
+                if usize::from(index) >= super::MAX_SUBSIGS {
+                    return Err(error::Parse::SubSigIndexOverflow(position));
+                }
+                Ok(Box::new(SigIndex {
+                    operation: None,
+                    index,
+                    modifier: None,
+                }))
+            }
+            _ => Err(error::Parse::ExpectedOperand(self.position())),
+        }
+    }
+
+    fn modifier(&mut self) -> Result<Option<Modifier>, error::Parse> {
+        self.skip_whitespace();
+        let Some(mod_op) = self.peek().and_then(|byte| ModOp::try_from(byte).ok()) else {
+            return Ok(None);
+        };
+        self.pos += 1;
+        self.skip_whitespace();
+        let match_req = self
+            .number()?
+            .ok_or_else(|| error::Parse::ModifierMatchReqMissing(self.position()))?;
+        self.skip_whitespace();
+        let match_uniq = if self.peek() == Some(b',') {
+            self.pos += 1;
+            self.skip_whitespace();
+            Some(
+                self.number()?
+                    .ok_or_else(|| error::Parse::ModifierMatchUniqMissing(self.position()))?,
+            )
+        } else {
+            None
+        };
+        self.skip_whitespace();
+        Ok(Some(Modifier {
+            mod_op,
+            match_req,
+            match_uniq,
+        }))
+    }
+
+    fn group(&mut self, depth: u8) -> Result<Box<dyn Element>, error::Parse> {
+        let mut operation = None;
+        let mut elements = Vec::new();
+        loop {
+            let mut element = self.operand(depth)?;
+            element.set_operation(operation);
+            element.set_modifier(self.modifier()?);
+            elements.push(element);
+            match self.peek() {
+                Some(b')') if depth > 0 => {
+                    self.pos += 1;
+                    break;
+                }
+                None if depth == 0 => break,
+                Some(byte @ (b'&' | b'|')) => {
+                    operation = Operation::try_from(byte).ok();
+                    self.pos += 1;
+                }
+                Some(byte) => {
+                    return Err(error::Parse::InvalidCharacter(self.position(), byte.into()));
+                }
+                None => return Err(error::Parse::UnclosedGroup),
+            }
+        }
+        Ok(Box::new(Expr {
+            depth,
+            operation: None,
+            elements,
+            modifier: None,
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Element;
+
+    fn parse_expr(expr: &[u8]) -> Box<dyn Element> {
+        <Box<dyn Element>>::try_from(expr).expect("parse logical expression")
+    }
+
+    #[test]
+    fn rejects_suspicious_clamav_leaf_suffixes() {
+        for expr in [
+            b"(0&1&2&3i)|4".as_slice(),
+            b"0:0&1",
+            b"0,1-4&1,1-4&2,1-4",
+            b"0&1&2&3&4%5",
+        ] {
+            let parsed: Result<Box<dyn Element>, _> = expr.try_into();
+            assert!(
+                parsed.is_err(),
+                "unexpectedly parsed {}",
+                String::from_utf8_lossy(expr)
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_whitespace_around_operators_and_modifiers() {
+        assert_eq!("0&1>200", parse_expr(b"0 & 1 > 200").to_string());
+        assert_eq!("0&(1)", parse_expr(b"0 & (1)").to_string());
+    }
+
+    #[test]
+    fn rejects_whitespace_inside_logical_numbers_or_between_operands() {
+        for expr in [
+            b"1 2&0".as_slice(),
+            b"0&1>2 00",
+            b"0&1>2,0 1",
+            b"0 (1)",
+            b"(0) (1)",
+            b"0&1 (2)",
+            b"0=1 (2)",
+            b"0=1,1 (2)",
+        ] {
+            let parsed: Result<Box<dyn Element>, _> = expr.try_into();
+            assert!(
+                parsed.is_err(),
+                "unexpectedly parsed {}",
+                String::from_utf8_lossy(expr)
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_leaf_count_modifier_stays_on_leaf() {
+        let expr = parse_expr(b"0&1>200");
+        let group = expr.as_expr().expect("top-level expression");
+        assert!(group.modifier().is_none());
+        assert_eq!("0&1>200", group.to_string());
+    }
+
+    #[test]
+    fn trailing_group_count_modifier_stays_on_group() {
+        let expr = parse_expr(b"0&(1&2)=0");
+        let group = expr.as_expr().expect("top-level expression");
+        assert!(group.modifier().is_none());
+        assert_eq!("0&(1&2)=0", group.to_string());
+
+        let trailing = group.elements()[1]
+            .as_expr()
+            .expect("second element should be grouped");
+        assert!(trailing.modifier().is_some());
+    }
+
+    #[test]
+    fn whole_parenthesized_expression_modifier_stays_on_group() {
+        let expr = parse_expr(b"(0&1)>1");
+        let group = expr.as_expr().expect("top-level expression");
+        assert!(group.modifier().is_none());
+        assert_eq!("(0&1)>1", group.to_string());
+
+        let inner = group.elements()[0]
+            .as_expr()
+            .expect("first element should be grouped");
+        assert!(inner.modifier().is_some());
+    }
+
+    #[test]
+    fn malformed_expressions_return_errors() {
+        for input in [
+            "",
+            "0)",
+            "(0",
+            "()",
+            "(=1)",
+            "0&",
+            "&0",
+            "0&|1",
+            "0=1>2",
+            "256",
+            "64",
+            "0=184467440737095516160",
+        ] {
+            assert!(
+                <Box<dyn Element>>::try_from(input.as_bytes()).is_err(),
+                "{input}"
+            );
+        }
+        let deep = format!("{}0{}", "(".repeat(65), ")".repeat(65));
+        assert!(matches!(
+            <Box<dyn Element>>::try_from(deep.as_bytes()),
+            Err(super::error::Parse::NestingLimit(_))
+        ));
+    }
+
     #[test]
     fn large_set() {
         // This test mainly confirms that expressions don't crash, and outputs
@@ -475,10 +587,13 @@ mod tests {
             match element {
                 Ok(element) => {
                     eprintln!("{i}.  after = {element}");
-                    assert_eq!(before, element.to_string());
+                    let normalized = element.to_string();
+                    let reparsed: Result<Box<dyn super::Element>, _> =
+                        normalized.as_bytes().try_into();
+                    reparsed.expect("normalized expression should parse");
                 }
                 Err(e) => {
-                    eprintln!("{}.  error = {}", i, &e);
+                    eprintln!("{i}.  error = {e}");
                     errs.push((before.to_owned(), e));
                 }
             }
