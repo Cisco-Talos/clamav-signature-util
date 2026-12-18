@@ -137,17 +137,11 @@ impl Verifier {
             }
 
             let Ok(cert_bytes) = std::fs::read(&path) else {
-                log::debug!(
-                    "error reading certificate file {path}; skipping",
-                    path = path.display()
-                );
+                log::debug!("error reading certificate file; skipping");
                 continue;
             };
             let Ok(certs) = X509::stack_from_pem(&cert_bytes) else {
-                log::debug!(
-                    "error parsing certificate file {path}; skipping",
-                    path = path.display()
-                );
+                log::debug!("error parsing certificate file; skipping");
                 continue;
             };
             for cert in certs {

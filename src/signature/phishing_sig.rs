@@ -239,6 +239,24 @@ impl PhishingSig {
 }
 
 impl Signature for PhishingSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        if let Some(range) = &sigmeta.f_level {
+            let min = range.start().ok_or_else(|| {
+                ToSigBytesError::UnsupportedValue("phishing FLEVEL requires a minimum".into())
+            })?;
+            write!(bytes, ":{min}")?;
+            if let Some(max) = range.max() {
+                write!(bytes, "-{max}")?;
+            }
+        }
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         // Mostphishing signatures don't have names
         match self {

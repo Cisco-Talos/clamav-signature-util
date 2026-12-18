@@ -44,7 +44,11 @@ pub enum SigType {
     PEImportHash,
     /// Yara signature
     Yara,
-    /// [Digital signature](crate::signature::digital_sig::DigitalSig)
+    /// Digital signature.
+    #[cfg_attr(
+        feature = "codesign",
+        doc = "See [DigitalSig](crate::signature::digital_sig::DigitalSig)."
+    )]
     DigitalSignature,
 }
 

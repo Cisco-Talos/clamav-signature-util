@@ -84,6 +84,17 @@ ARGS:
     <FILE_OR_DIR>...    Files or directory containing files to process
 ```
 
+For library round trips, pair `parse_from_cvd_with_meta` with
+`Signature::to_sigbytes_with_meta` to preserve database fields such as FLEVEL
+bounds. Inferred bounds may appear explicitly in the export. CDB parsing
+follows the engine field positions. Use
+`ContainerMetadataSig::from_legacy_without_res2` for utility records that
+explicitly omit the reserved field.
+
+The opt-in `validate_regex` feature checks patterns against Rust's `regex`
+syntax. It can reject valid PCRE patterns that rely on features such as
+backreferences.
+
 ## Contributing
 
 [There are many ways to contribute](CONTRIBUTING.md).

@@ -18,19 +18,21 @@
 
 ➕Parse YARA-compatible negated hex body-signature tokens, requiring flevel 240 (ClamAV 1.6.0).
 
-➕Accept valid current ClamAV `daily` and `main` signatures using wildcard-heavy body patterns, open-ended ranges, alternative-string anchors, target-only descriptors, and PCRE fields containing semicolons or inner slashes.
+➕Expand parsing for tested records from ClamAV `daily` and `main`, including wildcard-heavy body patterns, open-ended ranges, alternative-string anchors, target-only descriptors, and PCRE fields containing semicolons or inner slashes.
 
 🌌Add the default-on `codesign` feature so parser-only consumers can disable the OpenSSL dependency with `default-features = false`.
 
 🌌Move unsupported-signature diagnostics out of library parsing paths so library consumers receive structured errors and the CLI owns user-facing messages.
 
-🌌Add PE import-hash, false-positive-hash, and new parser feature metadata, including ClamAV-compatible FLEVEL and serialization behavior.
+🌌Add PE import-hash and false-positive-hash feature metadata. Accept MD5, SHA-1, and SHA-256 `.imp` digests and infer FLEVEL 90 when the record omits MinFL. Use `Signature::to_sigbytes_with_meta` to render database records with their FLEVEL bounds.
 
-🐛Return structured parse errors instead of panicking on invalid body signatures.
+🌌The public `SigType`, `Feature`, `Pattern`, `MatchByte`, and `SigValidationError` enums have new variants.
+
+🐛Return structured errors for malformed body tokens and logical expression syntax. Bound logical signature tokenization and enforce ClamAV’s 64-subsig limit.
 
 🐛Fix byte-compare text lengths, negative hexadecimal comparisons, raw-binary extraction semantics, logical-expression modifier scope and round trips, PCRE field tokenization, CDB field ambiguity, FTM direct-memory round trips, and PE/hash FLEVEL validation.
 
-🛡Reject MD5 and SHA1 false-positive/trust hashes to prevent unsafe publication; enforce ClamAV wildcard-size alerting-hash FLEVEL rules.
+🛡Allow inspection of MD5 and SHA-1 false-positive hashes and reject them during validation to prevent unsafe publication. Maintain the wildcard-size alerting-hash FLEVEL policy.
 
 ## Version 1.2.6
 

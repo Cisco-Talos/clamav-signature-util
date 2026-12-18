@@ -16,7 +16,7 @@
  *  MA 02110-1301, USA.
  */
 
-use crate::util::ParseNumberError;
+use crate::util::{parse_number_dec, ParseNumberError};
 
 /// Errors common to hash-based signatures
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -30,6 +30,9 @@ pub enum ParseError {
     #[error("missing field: {0}")]
     MissingField(String),
 
+    #[error("size {0} must be between 1 and 4294967294")]
+    InvalidFileSize(usize),
+
     #[error("parsing size: {0}")]
     ParseSize(ParseNumberError<usize>),
 
@@ -41,6 +44,16 @@ pub enum ParseError {
 
     #[error("Parsing hash signature: {0}")]
     ParseHash(#[from] crate::util::ParseHashError),
+}
+
+pub(super) fn parse_file_size(bytes: &[u8]) -> Result<usize, ParseError> {
+    let size = parse_number_dec(bytes).map_err(ParseError::ParseSize)?;
+    // The ClamAV loader reserves 0 for wildcard sizes and rejects UINT32_MAX.
+    if (1..u32::MAX as usize).contains(&size) {
+        Ok(size)
+    } else {
+        Err(ParseError::InvalidFileSize(size))
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]

@@ -49,32 +49,31 @@ impl FalsePositiveFileHashSig {
 }
 
 impl Signature for FalsePositiveFileHashSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        sigmeta.append_flevel_suffix(bytes)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
     fn validate(&self, sigmeta: &SigMeta) -> Result<(), super::SigValidationError> {
-        // Verify appropriate flevels for wildcard file size and hash type
-        match &self.hash {
-            Hash::Md5(_) => {
-                // md5 based wildcard hashes are not allowed.
-                return Err(super::SigValidationError::HashSig(
-                    ValidationError::HashSig("MD5 FP signature hashes are not allowed".to_string()),
-                ));
-            }
-            Hash::Sha1(_) => {
-                // sha1 based wildcard hashes are not allowed.
-                return Err(super::SigValidationError::HashSig(
-                    ValidationError::HashSig(
-                        "SHA1 FP signature hashes are not allowed".to_string(),
-                    ),
-                ));
-            }
-            Hash::Sha2_256(_) => {
-                // False-positive hashes are calculated only after an alert,
-                // so wildcard SHA-256 hashes do not require the ordinary
-                // alerting-hash flevel floor.
-            }
+        // Publication requires SHA-256. Parse weaker digests so consumers
+        // can inspect existing databases and report validation failures.
+        let invalid_digest = match &self.hash {
+            Hash::Md5(_) => Some("MD5 FP signature hashes are not allowed"),
+            Hash::Sha1(_) => Some("SHA1 FP signature hashes are not allowed"),
+            Hash::Sha2_256(_) => None,
+        };
+        if let Some(message) = invalid_digest {
+            return Err(super::SigValidationError::HashSig(
+                ValidationError::HashSig(message.to_owned()),
+            ));
         }
 
         self.validate_flevel(sigmeta)?;
@@ -126,9 +125,9 @@ impl FromSigBytes for FalsePositiveFileHashSig {
         let file_size = parse_field!(
             OPTIONAL
             fields,
-            parse_number_dec,
+            super::hash::parse_file_size,
             ParseError::MissingFileSize,
-            ParseError::ParseSize
+            std::convert::identity
         )?;
         let name = str::from_utf8(fields.next().ok_or(FromSigBytesParseError::MissingName)?)
             .map_err(FromSigBytesParseError::NameNotUnicode)?

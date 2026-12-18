@@ -868,8 +868,8 @@ fn error_display() {
         pos: Position::End,
         found: b'x'.into(),
     };
-    let _ = format!("{}", &err);
-    let _ = format!("{:?}", &err);
+    let _ = format!("{err}");
+    let _ = format!("{err:?}");
 }
 
 #[test]

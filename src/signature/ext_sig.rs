@@ -356,6 +356,15 @@ impl TryFrom<&[u8]> for OffsetPos {
 }
 
 impl Signature for ExtendedSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        sigmeta.append_flevel_suffix(bytes)
+    }
+
     fn name(&self) -> &str {
         if let Some(name) = &self.name {
             name
@@ -363,60 +372,13 @@ impl Signature for ExtendedSig {
             "anonymous"
         }
     }
-
-    fn validate(&self, sigmeta: &SigMeta) -> Result<(), super::SigValidationError> {
-        self.validate_subelements(sigmeta)?;
-        self.validate_flevel(sigmeta)?;
-        Ok(())
-    }
-
-    fn validate_flevel(&self, sigmeta: &SigMeta) -> Result<(), super::SigValidationError> {
-        // Check the specified vs. the computed feature level
-        if let Some(computed_flevel) = self.computed_feature_level() {
-            if let Some(computed_min_flevel) = computed_flevel.start() {
-                // Some features within this signature have a minimum feature level.
-                // Confirm that the signature specifies it (or a higher level)
-                match &sigmeta.f_level {
-                    Some(f_level) => match f_level.start() {
-                        Some(spec_min_flevel) => {
-                            if spec_min_flevel < computed_min_flevel {
-                                return Err(super::SigValidationError::SpecifiedMinFLevelTooLow {
-                                    spec_min_flevel,
-                                    computed_min_flevel,
-                                    feature_set: self.features().into(),
-                                });
-                            }
-                        }
-                        None => {
-                            // This is the [unlikely] case where a *maximum* FLevel
-                            // was specified without a minimum, but a minimum is required.
-                            return Err(super::SigValidationError::MinFLevelNotSpecified {
-                                computed_min_flevel,
-                                feature_set: self.features().into(),
-                            });
-                        }
-                    },
-                    None => {
-                        return Err(super::SigValidationError::MinFLevelNotSpecified {
-                            computed_min_flevel,
-                            feature_set: self.features().into(),
-                        });
-                    }
-                }
-            }
-            // TODO: check maximum, as well (but maximums are not presently computed)
-        }
-
-        Ok(())
-    }
 }
 
 impl EngineReq for ExtendedSig {
     fn features(&self) -> Set {
         self.body_sig
             .as_ref()
-            .map(BodySig::features)
-            .unwrap_or_default()
+            .map_or_else(Set::default, BodySig::features)
     }
 }
 

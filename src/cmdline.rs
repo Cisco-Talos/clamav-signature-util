@@ -262,16 +262,19 @@ fn process_sigs<F: Read>(opt: &Opt, sig_type: SigType, fh: &mut F) -> Result<()>
                 }
 
                 if opt.check_export {
-                    // Note: This naively compares the two signatures after
-                    // downcasing to suppress issues with different case of hex
-                    // values (a-f/A-F)
-                    let exported = sig.to_sigbytes().unwrap();
-                    if str::from_utf8(exported.as_bytes()).unwrap().to_lowercase()
-                        != str::from_utf8(sigbuf.as_bytes()).unwrap().to_lowercase()
-                    {
-                        eprintln!("Export mismatch:");
-                        eprintln!(" < {sigbuf}");
-                        eprintln!(" > {exported}");
+                    match sig.to_sigbytes_with_meta(&sigmeta) {
+                        Ok(exported)
+                            if !exported.as_bytes().eq_ignore_ascii_case(sigbuf.as_bytes()) =>
+                        {
+                            eprintln!("Export mismatch:");
+                            eprintln!(" < {sigbuf}");
+                            eprintln!(" > {exported}");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!("Unable to export signature on line {line_no}: {error}");
+                            err_count += 1;
+                        }
                     }
                 }
             }

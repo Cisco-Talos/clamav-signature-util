@@ -49,6 +49,15 @@ impl FileHashSig {
 }
 
 impl Signature for FileHashSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        sigmeta.append_flevel_suffix(bytes)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -149,9 +158,9 @@ impl FromSigBytes for FileHashSig {
         let file_size = parse_field!(
             OPTIONAL
             fields,
-            parse_number_dec,
+            super::hash::parse_file_size,
             ParseError::MissingFileSize,
-            ParseError::ParseSize
+            std::convert::identity
         )?;
         let name = str::from_utf8(fields.next().ok_or(FromSigBytesParseError::MissingName)?)
             .map_err(FromSigBytesParseError::NameNotUnicode)?

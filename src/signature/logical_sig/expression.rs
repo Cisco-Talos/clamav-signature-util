@@ -313,243 +313,147 @@ impl TryFrom<&[u8]> for Box<dyn Element> {
     type Error = error::Parse;
 
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        let mut bytes = value.iter().copied().enumerate();
-        parse_element(&mut bytes, 0)
+        let mut parser = ExpressionParser {
+            bytes: value,
+            pos: 0,
+        };
+        parser.group(0)
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn parse_element<B>(byte_stream: &mut B, depth: u8) -> Result<Box<dyn Element>, error::Parse>
-where
-    B: Iterator<Item = (usize, u8)> + Clone,
-{
-    #[derive(Debug)]
-    enum State {
-        // Next item should be a signature index or an expression
-        Initial,
-        // Found modifier operator, reading required matches
-        ModReq,
-        // Found the comma in the modifier
-        ModUniq,
-        // Found something that indicated the end of a modifier
-        ApplyModifier,
+// Bound both parsing recursion and subsequent traversal of the expression tree.
+const MAX_GROUP_DEPTH: u8 = 64;
+
+struct ExpressionParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl ExpressionParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
     }
 
-    let mut state = State::Initial;
-    let mut sig_id = None;
-    let mut operation = None;
-    let mut mod_op = None;
-    let mut match_req: Option<ModifierValue> = None;
-    let mut match_uniq: Option<ModifierValue> = None;
-    let mut elements = vec![];
-    let mut modifier = None;
-    let mut modval_pos = None;
-    let mut modifier_targets_last_element = false;
-
-    'handle_stream: loop {
-        let b = byte_stream.next();
-        'handle_byte: loop {
-            match state {
-                State::Initial => match b {
-                    Some((pos, b)) if b.is_ascii_whitespace() => {
-                        let adjacent_to_operand =
-                            sig_id.is_some() || (operation.is_none() && !elements.is_empty());
-                        let next_is_operand = next_non_whitespace(byte_stream.clone())
-                            .is_some_and(|(_, byte)| byte.is_ascii_digit() || byte == b'(');
-                        if adjacent_to_operand && next_is_operand {
-                            return Err(error::Parse::InvalidCharacter(pos.into(), b.into()));
-                        }
-                    }
-                    Some((_, b'(')) => {
-                        let mut element = parse_element(byte_stream, depth + 1)?;
-                        // Apply the prior operation (if any)
-                        element.set_operation(operation.take());
-                        elements.push(element);
-                    }
-                    Some((_, b')')) => {
-                        if depth > 0 {
-                            break 'handle_stream;
-                        }
-                        // FIXME: panic?
-                        panic!("unmatched closing paren found");
-                    }
-                    // next digit
-                    Some((_, b)) if b.is_ascii_digit() => {
-                        sig_id = Some((b - b'0') + sig_id.unwrap_or_default() * 10);
-                    }
-                    // everything else
-                    Some((pos, op)) if b.is_some() => {
-                        let pushed_sig_index = sig_id.is_some();
-                        if sig_id.is_some() {
-                            let expr = Box::new(SigIndex {
-                                operation: operation.take(),
-                                index: sig_id.take().unwrap(),
-                                modifier: modifier.take(),
-                            });
-                            elements.push(expr);
-                        }
-                        if let Ok(this_op) = Operation::try_from(op) {
-                            // No double-character operators are supported
-                            if operation.is_some() {
-                                return Err(error::Parse::UnexpectedOperator(pos.into()));
-                            }
-                            operation = Some(this_op);
-                        } else if let Ok(this_modop) = ModOp::try_from(op) {
-                            mod_op = Some(this_modop);
-                            state = State::ModReq;
-                            modifier_targets_last_element = pushed_sig_index;
-                            modval_pos = None;
-                        } else {
-                            return Err(error::Parse::InvalidCharacter(pos.into(), op.into()));
-                        }
-                    }
-                    None => break 'handle_stream,
-                    _ => unreachable!(),
-                },
-                State::ModReq => match b {
-                    Some((pos, b)) if b.is_ascii_whitespace() => {
-                        if match_req.is_some()
-                            && next_non_whitespace(byte_stream.clone())
-                                .is_some_and(|(_, byte)| byte.is_ascii_digit() || byte == b'(')
-                        {
-                            return Err(error::Parse::InvalidCharacter(pos.into(), b.into()));
-                        }
-                    }
-                    Some((pos, b)) if b.is_ascii_digit() => {
-                        let start_pos = if let Some(pos) = modval_pos {
-                            pos
-                        } else {
-                            modval_pos = Some(pos);
-                            pos
-                        };
-                        match_req = Some(
-                            ((b - b'0') as ModifierValue)
-                                .checked_add(
-                                    match_req.unwrap_or_default().checked_mul(10).ok_or_else(
-                                        || {
-                                            error::Parse::ModifierMatchValueOverflow(
-                                                (start_pos..=pos).into(),
-                                            )
-                                        },
-                                    )?,
-                                )
-                                .ok_or_else(|| {
-                                    error::Parse::ModifierMatchValueOverflow(
-                                        (start_pos..=pos).into(),
-                                    )
-                                })?,
-                        );
-                    }
-                    Some((_, b',')) => state = State::ModUniq,
-                    _ => {
-                        state = State::ApplyModifier;
-                        continue 'handle_byte;
-                    }
-                },
-                State::ModUniq => match b {
-                    Some((pos, b)) if b.is_ascii_whitespace() => {
-                        if match_uniq.is_some()
-                            && next_non_whitespace(byte_stream.clone())
-                                .is_some_and(|(_, byte)| byte.is_ascii_digit() || byte == b'(')
-                        {
-                            return Err(error::Parse::InvalidCharacter(pos.into(), b.into()));
-                        }
-                    }
-                    Some((pos, b)) if b.is_ascii_digit() => {
-                        let start_pos = if let Some(pos) = modval_pos {
-                            pos
-                        } else {
-                            modval_pos = Some(pos);
-                            pos
-                        };
-                        match_uniq = Some(
-                            ((b - b'0') as ModifierValue)
-                                .checked_add(
-                                    match_uniq.unwrap_or_default().checked_mul(10).ok_or_else(
-                                        || {
-                                            error::Parse::ModifierMatchValueOverflow(
-                                                (start_pos..=pos).into(),
-                                            )
-                                        },
-                                    )?,
-                                )
-                                .ok_or_else(|| {
-                                    error::Parse::ModifierMatchValueOverflow(
-                                        (start_pos..=pos).into(),
-                                    )
-                                })?,
-                        );
-                    }
-                    pos_and_byte => {
-                        if match_uniq.is_none() {
-                            return Err(error::Parse::ModifierMatchUniqMissing(
-                                pos_and_byte.into(),
-                            ));
-                        }
-                        state = State::ApplyModifier;
-                        continue 'handle_byte;
-                    }
-                },
-                State::ApplyModifier => {
-                    assert!(modifier.is_none(), "Already had a modifier!");
-                    if match_req.is_none() {
-                        return Err(error::Parse::ModifierMatchReqMissing(b.into()));
-                    }
-                    let this_modifier = Some(Modifier {
-                        mod_op: mod_op.take().unwrap(),
-                        match_req: match_req.take().unwrap(),
-                        match_uniq: match_uniq.take(),
-                    });
-                    // A modifier applies to the element it follows. This is
-                    // true even when the modified element is the final
-                    // parenthesized group in a larger expression, as in
-                    // `0&(1&2)=0`.
-                    if b.is_some() || modifier_targets_last_element || !elements.is_empty() {
-                        if let Some(element) = elements.last_mut() {
-                            // eprintln!("Applying modifier to last element ({:?}", &element);
-                            element.set_modifier(this_modifier);
-                            // eprintln!("Applied modifier to last element  ({:?}", &element);
-                        } else {
-                            panic!("Modifier with no prior expression");
-                        }
-                    } else {
-                        // eprintln!("Apply modifier to this expression (saving for later)");
-                        modifier = this_modifier;
-                    }
-                    modifier_targets_last_element = false;
-                    state = State::Initial;
-                    continue 'handle_byte;
-                }
-            }
-
-            break;
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.pos += 1;
         }
     }
 
-    if let Some(sig_id) = sig_id {
-        let expr = Box::new(SigIndex {
-            operation: operation.take(),
-            index: sig_id,
-            // modifier: modifier.take(),
-            modifier: None,
-        });
-        // eprintln!("Push final expr = {:?}", expr);
-        elements.push(expr);
+    fn position(&self) -> error::Position {
+        self.peek()
+            .map_or(error::Position::End, |_| self.pos.into())
     }
 
-    Ok(Box::new(Expr {
-        depth,
-        operation,
-        elements,
-        modifier,
-    }))
-}
+    fn number(&mut self) -> Result<Option<usize>, error::Parse> {
+        let start = self.pos;
+        let mut value = 0_usize;
+        while let Some(byte @ b'0'..=b'9') = self.peek() {
+            value = value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(usize::from(byte - b'0')))
+                .ok_or_else(|| {
+                    error::Parse::ModifierMatchValueOverflow((start..=self.pos).into())
+                })?;
+            self.pos += 1;
+        }
+        Ok((self.pos > start).then_some(value))
+    }
 
-fn next_non_whitespace<B>(mut byte_stream: B) -> Option<(usize, u8)>
-where
-    B: Iterator<Item = (usize, u8)>,
-{
-    byte_stream.find(|(_, byte)| !byte.is_ascii_whitespace())
+    fn operand(&mut self, depth: u8) -> Result<Box<dyn Element>, error::Parse> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'(') => {
+                if depth == MAX_GROUP_DEPTH {
+                    return Err(error::Parse::NestingLimit(self.position()));
+                }
+                self.pos += 1;
+                self.group(depth + 1)
+            }
+            Some(byte @ b'0'..=b'9') => {
+                let position = self.position();
+                let mut index = byte - b'0';
+                self.pos += 1;
+                while let Some(byte @ b'0'..=b'9') = self.peek() {
+                    index = index
+                        .checked_mul(10)
+                        .and_then(|index| index.checked_add(byte - b'0'))
+                        .ok_or_else(|| error::Parse::SubSigIndexOverflow(self.position()))?;
+                    self.pos += 1;
+                }
+                if usize::from(index) >= super::MAX_SUBSIGS {
+                    return Err(error::Parse::SubSigIndexOverflow(position));
+                }
+                Ok(Box::new(SigIndex {
+                    operation: None,
+                    index,
+                    modifier: None,
+                }))
+            }
+            _ => Err(error::Parse::ExpectedOperand(self.position())),
+        }
+    }
+
+    fn modifier(&mut self) -> Result<Option<Modifier>, error::Parse> {
+        self.skip_whitespace();
+        let Some(mod_op) = self.peek().and_then(|byte| ModOp::try_from(byte).ok()) else {
+            return Ok(None);
+        };
+        self.pos += 1;
+        self.skip_whitespace();
+        let match_req = self
+            .number()?
+            .ok_or_else(|| error::Parse::ModifierMatchReqMissing(self.position()))?;
+        self.skip_whitespace();
+        let match_uniq = if self.peek() == Some(b',') {
+            self.pos += 1;
+            self.skip_whitespace();
+            Some(
+                self.number()?
+                    .ok_or_else(|| error::Parse::ModifierMatchUniqMissing(self.position()))?,
+            )
+        } else {
+            None
+        };
+        self.skip_whitespace();
+        Ok(Some(Modifier {
+            mod_op,
+            match_req,
+            match_uniq,
+        }))
+    }
+
+    fn group(&mut self, depth: u8) -> Result<Box<dyn Element>, error::Parse> {
+        let mut operation = None;
+        let mut elements = Vec::new();
+        loop {
+            let mut element = self.operand(depth)?;
+            element.set_operation(operation);
+            element.set_modifier(self.modifier()?);
+            elements.push(element);
+            match self.peek() {
+                Some(b')') if depth > 0 => {
+                    self.pos += 1;
+                    break;
+                }
+                None if depth == 0 => break,
+                Some(byte @ (b'&' | b'|')) => {
+                    operation = Operation::try_from(byte).ok();
+                    self.pos += 1;
+                }
+                Some(byte) => {
+                    return Err(error::Parse::InvalidCharacter(self.position(), byte.into()));
+                }
+                None => return Err(error::Parse::UnclosedGroup),
+            }
+        }
+        Ok(Box::new(Expr {
+            depth,
+            operation: None,
+            elements,
+            modifier: None,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -639,6 +543,34 @@ mod tests {
     }
 
     #[test]
+    fn malformed_expressions_return_errors() {
+        for input in [
+            "",
+            "0)",
+            "(0",
+            "()",
+            "(=1)",
+            "0&",
+            "&0",
+            "0&|1",
+            "0=1>2",
+            "256",
+            "64",
+            "0=184467440737095516160",
+        ] {
+            assert!(
+                <Box<dyn Element>>::try_from(input.as_bytes()).is_err(),
+                "{input}"
+            );
+        }
+        let deep = format!("{}0{}", "(".repeat(65), ")".repeat(65));
+        assert!(matches!(
+            <Box<dyn Element>>::try_from(deep.as_bytes()),
+            Err(super::error::Parse::NestingLimit(_))
+        ));
+    }
+
+    #[test]
     fn large_set() {
         // This test mainly confirms that expressions don't crash, and outputs
         // the expressions for human inspection.
@@ -661,7 +593,7 @@ mod tests {
                     reparsed.expect("normalized expression should parse");
                 }
                 Err(e) => {
-                    eprintln!("{}.  error = {}", i, &e);
+                    eprintln!("{i}.  error = {e}");
                     errs.push((before.to_owned(), e));
                 }
             }

@@ -65,6 +65,15 @@ impl PEImportHashSig {
 }
 
 impl Signature for PEImportHashSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        sigmeta.append_flevel_suffix(bytes)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -72,10 +81,16 @@ impl Signature for PEImportHashSig {
 
 impl EngineReq for PEImportHashSig {
     fn features(&self) -> Set {
-        Set::from_static(match self.size {
-            None => &[Feature::PEImportHash, Feature::HashSizeUnknown],
-            Some(_) => &[Feature::PEImportHash],
-        })
+        let hash_feature = match self.hash {
+            Hash::Md5(_) => None,
+            Hash::Sha1(_) => Some(Feature::HashSha1),
+            Hash::Sha2_256(_) => Some(Feature::HashSha256),
+        };
+        Set::from(
+            std::iter::once(Feature::PEImportHash)
+                .chain(self.size.is_none().then_some(Feature::HashSizeUnknown))
+                .chain(hash_feature),
+        )
     }
 }
 
@@ -95,6 +110,15 @@ impl FromSigBytes for PEImportHashSig {
 }
 
 impl Signature for PESectionHashSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        sigmeta.append_flevel_suffix(bytes)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -173,9 +197,9 @@ fn parse_pe_hash_sigbytes<'a, SB: Into<&'a SigBytes>>(
     let size = parse_field!(
         OPTIONAL
         fields,
-        parse_number_dec,
+        super::hash::parse_file_size,
         ParseError::MissingFileSize,
-        ParseError::ParseSize
+        std::convert::identity
     )?;
     let hash = util::parse_hash(
         fields
@@ -228,17 +252,12 @@ fn parse_pe_import_hash_sigbytes<'a, SB: Into<&'a SigBytes>>(
             .ok_or(ParseError::MissingField("hash_string".to_string()))?,
     )
     .map_err(ParseError::ParseHash)?;
-    if !matches!(hash, Hash::Md5(_)) {
-        return Err(FromSigBytesParseError::HashSig(
-            ParseError::InvalidValueFor("PE import hash signatures require MD5".to_owned()),
-        ));
-    }
     let size = parse_field!(
         OPTIONAL
         fields,
-        parse_number_dec,
+        super::hash::parse_file_size,
         ParseError::MissingFileSize,
-        ParseError::ParseSize
+        std::convert::identity
     )?;
     let name = str::from_utf8(fields.next().ok_or(FromSigBytesParseError::MissingName)?)
         .map_err(FromSigBytesParseError::NameNotUnicode)?
@@ -254,6 +273,8 @@ fn parse_pe_import_hash_sigbytes<'a, SB: Into<&'a SigBytes>>(
         } else {
             sigmeta.f_level = Some((min_flevel..).into());
         }
+    } else {
+        sigmeta.f_level = Some((Feature::PEImportHash.min_flevel()..).into());
     }
 
     Ok((name, size, hash, sigmeta))
@@ -359,31 +380,30 @@ mod tests {
     }
 
     #[test]
-    fn import_hash_requires_flevel_90() {
-        let bytes = b"44d88612fea8a8f36de82e1278abb02f:68:Win.Test.IMP-1".into();
-        let (sig, meta) = PEImportHashSig::from_sigbytes(&bytes).unwrap();
-        let error = sig.validate(&meta).expect_err("missing flevel rejected");
-        assert!(matches!(
-            error,
-            crate::signature::SigValidationError::MinFLevelNotSpecified {
-                computed_min_flevel: 90,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn import_hash_rejects_non_md5_hashes() {
-        for bytes in [
-            b"62dd70f5e7530e0239901ac186f1f9ae39292561:68:Win.Test.IMP-SHA1".as_slice(),
-            b"71e7b604d18aefd839e51a39c88df8383bb4c071dc31f87f00a2b5df580d4495:68:Win.Test.IMP-SHA256".as_slice(),
+    fn import_hash_infers_flevel_90_and_validates_explicit_bounds() {
+        for (digest, size) in [
+            ("44d88612fea8a8f36de82e1278abb02f", "68"),
+            ("62dd70f5e7530e0239901ac186f1f9ae39292561", "*"),
+            (
+                "71e7b604d18aefd839e51a39c88df8383bb4c071dc31f87f00a2b5df580d4495",
+                "68",
+            ),
         ] {
-            let error = PEImportHashSig::from_sigbytes(&SigBytes::from(bytes))
-                .expect_err("non-MD5 import hash rejected");
-            assert!(matches!(
-                error,
-                FromSigBytesParseError::HashSig(ParseError::InvalidValueFor(_))
-            ));
+            let bytes = SigBytes::from(format!("{digest}:{size}:Win.Test.IMP"));
+            let (sig, meta) = PEImportHashSig::from_sigbytes(&bytes).unwrap();
+            assert_eq!(meta.f_level, Some((90..).into()));
+            sig.validate(&meta).unwrap();
+
+            for (bounds, valid) in [("89:255", false), ("95:94", false), ("90:255", true)] {
+                let bytes = SigBytes::from(format!("{digest}:{size}:Win.Test.IMP:{bounds}"));
+                let (sig, meta) = PEImportHashSig::from_sigbytes(&bytes).unwrap();
+                assert_eq!(sig.validate(&meta).is_ok(), valid);
+                assert_eq!(sig.to_sigbytes_with_meta(&meta).unwrap(), bytes);
+                let (_, reparsed) =
+                    PEImportHashSig::from_sigbytes(&sig.to_sigbytes_with_meta(&meta).unwrap())
+                        .unwrap();
+                assert_eq!(reparsed, meta);
+            }
         }
     }
 }

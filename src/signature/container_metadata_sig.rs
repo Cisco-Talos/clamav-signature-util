@@ -49,7 +49,7 @@ pub struct ContainerMetadataSig {
     is_encrypted: Option<bool>,
     file_pos: Option<usize>,
     res1_raw: Option<String>,
-    res2: Option<isize>,
+    res2_raw: Option<String>,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -111,8 +111,11 @@ pub enum ParseError {
     #[error("missing Res2 field")]
     MissingRes2,
 
-    #[error("invalid Res2 field: {0}")]
-    InvalidRes2(ParseNumberError<isize>),
+    #[error("Res2 field not unicode: {0}")]
+    Res2NotUnicode(str::Utf8Error),
+
+    #[error("unexpected trailing CDB field")]
+    TrailingField,
 
     #[error("Parsing min_flevel: {0}")]
     ParseMinFlevel(ParseNumberError<u32>),
@@ -125,14 +128,33 @@ pub enum ParseError {
 pub enum ValidationError {}
 
 impl FromSigBytes for ContainerMetadataSig {
-    #[allow(clippy::too_many_lines)]
     fn from_sigbytes<'a, SB: Into<&'a crate::sigbytes::SigBytes>>(
         sb: SB,
-    ) -> Result<(Box<dyn Signature>, super::SigMeta), FromSigBytesParseError> {
+    ) -> Result<(Box<dyn Signature>, SigMeta), FromSigBytesParseError> {
+        Self::parse(sb.into(), false)
+    }
+}
+
+impl ContainerMetadataSig {
+    /// Parse the historical utility layout that omits the Res2 field.
+    ///
+    /// A standard CDB record should use [FromSigBytes]. Its Res2 field can be
+    /// numeric, so the two layouts cannot be inferred from their values.
+    pub fn from_legacy_without_res2(
+        sb: &crate::sigbytes::SigBytes,
+    ) -> Result<(Box<dyn Signature>, SigMeta), FromSigBytesParseError> {
+        Self::parse(sb, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse(
+        sb: &crate::sigbytes::SigBytes,
+        legacy_without_res2: bool,
+    ) -> Result<(Box<dyn Signature>, SigMeta), FromSigBytesParseError> {
         let mut sigmeta = SigMeta::default();
 
         // Split on colons, but taking care to ignore escaped ones in case the regexp contains some
-        let mut fields = sb.into().as_bytes().split(unescaped_element(b'\\', b':'));
+        let mut fields = sb.as_bytes().split(unescaped_element(b'\\', b':'));
 
         // Field 1
         let name = str::from_utf8(fields.next().ok_or(FromSigBytesParseError::MissingName)?)
@@ -223,9 +245,28 @@ impl FromSigBytes for ContainerMetadataSig {
             ParseError::Res1NotUnicode
         )?;
 
-        let trailing_fields = fields.collect::<Vec<_>>();
-        let (res2, flevel_fields) = parse_res2_and_flevel_fields(&trailing_fields)?;
-        parse_flevel_fields(flevel_fields, &mut sigmeta)?;
+        let res2_raw = if legacy_without_res2 {
+            None
+        } else {
+            let res2 = fields.next().ok_or(ParseError::MissingRes2)?;
+            Some(
+                str::from_utf8(res2)
+                    .map_err(ParseError::Res2NotUnicode)?
+                    .to_owned(),
+            )
+        };
+        if let Some(min) = fields.next() {
+            let min = parse_number_dec(min).map_err(ParseError::ParseMinFlevel)?;
+            sigmeta.f_level = Some(if let Some(max) = fields.next() {
+                let max = parse_number_dec(max).map_err(ParseError::ParseMaxFlevel)?;
+                (min..=max).into()
+            } else {
+                (min..).into()
+            });
+        }
+        if fields.next().is_some() {
+            return Err(ParseError::TrailingField.into());
+        }
 
         Ok((
             Box::new(Self {
@@ -238,7 +279,7 @@ impl FromSigBytes for ContainerMetadataSig {
                 is_encrypted,
                 file_pos,
                 res1_raw,
-                res2,
+                res2_raw,
             }),
             sigmeta,
         ))
@@ -286,13 +327,31 @@ impl ContainerMetadataSig {
         self.res1_raw.as_deref()
     }
 
+    /// Return the reserved field when its value is a decimal integer.
     #[must_use]
     pub fn res2(&self) -> Option<isize> {
-        self.res2
+        self.res2_raw()
+            .and_then(|value| parse_number_dec(value.as_bytes()).ok())
+    }
+
+    /// Return the Res2 field exactly as written, including an empty value or
+    /// wildcard. The explicit historical layout has no Res2 field.
+    #[must_use]
+    pub fn res2_raw(&self) -> Option<&str> {
+        self.res2_raw.as_deref()
     }
 }
 
 impl Signature for ContainerMetadataSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        sigmeta.append_flevel_suffix(bytes)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -372,8 +431,8 @@ impl AppendSigBytes for ContainerMetadataSig {
         }
 
         sb.write_char(':')?;
-        if let Some(res2) = &self.res2 {
-            write!(sb, "{res2}")?;
+        if let Some(res2) = self.res2_raw() {
+            sb.write_str(res2)?;
         }
 
         Ok(())
@@ -382,67 +441,6 @@ impl AppendSigBytes for ContainerMetadataSig {
 
 fn parse_res1_raw(bytes: &[u8]) -> Result<String, str::Utf8Error> {
     str::from_utf8(bytes).map(ToOwned::to_owned)
-}
-
-fn parse_optional_res2(bytes: &[u8]) -> Result<Option<isize>, ParseNumberError<isize>> {
-    if bytes.is_empty() || bytes == b"*" {
-        Ok(None)
-    } else {
-        parse_number_dec(bytes).map(Some)
-    }
-}
-
-fn parse_res2_and_flevel_fields<'a>(
-    fields: &'a [&'a [u8]],
-) -> Result<(Option<isize>, &'a [&'a [u8]]), ParseError> {
-    match fields {
-        [] => Ok((None, &[])),
-        [res2] if res2.is_empty() || *res2 == b"*" => Ok((None, &[])),
-        [min_flevel] if is_probable_flevel(min_flevel) => Ok((None, fields)),
-        [res2] => parse_optional_res2(res2)
-            .map(|res2| (res2, &[][..]))
-            .map_err(ParseError::InvalidRes2),
-        [min_flevel, max_flevel] if is_legacy_flevel_pair(min_flevel, max_flevel) => {
-            Ok((None, fields))
-        }
-        [res2, flevel @ ..] => parse_optional_res2(res2)
-            .map(|res2| (res2, flevel))
-            .map_err(ParseError::InvalidRes2),
-    }
-}
-
-fn is_probable_flevel(bytes: &[u8]) -> bool {
-    parse_number_dec::<u32>(bytes).is_ok_and(|value| value >= 50)
-}
-
-fn is_legacy_flevel_pair(min_flevel: &[u8], max_flevel: &[u8]) -> bool {
-    let Ok(min_flevel) = parse_number_dec::<u32>(min_flevel) else {
-        return false;
-    };
-    let Ok(max_flevel) = parse_number_dec::<u32>(max_flevel) else {
-        return false;
-    };
-    min_flevel >= 50 && min_flevel <= max_flevel
-}
-
-fn parse_flevel_fields(
-    fields: &[&[u8]],
-    sigmeta: &mut SigMeta,
-) -> Result<(), FromSigBytesParseError> {
-    if let Some(min_flevel) = fields.first() {
-        if !min_flevel.is_empty() {
-            let min_flevel = parse_number_dec(min_flevel).map_err(ParseError::ParseMinFlevel)?;
-
-            if let Some(max_flevel) = fields.get(1) {
-                let max_flevel =
-                    parse_number_dec(max_flevel).map_err(ParseError::ParseMaxFlevel)?;
-                sigmeta.f_level = Some((min_flevel..=max_flevel).into());
-            } else {
-                sigmeta.f_level = Some((min_flevel..).into());
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -521,7 +519,7 @@ mod tests {
     #[test]
     fn old_layout_without_res2_preserves_flevel() {
         let bytes = SAMPLE_SIG_OLD_FLEVEL_WITHOUT_RES2.into();
-        let (sig, meta) = ContainerMetadataSig::from_sigbytes(&bytes).unwrap();
+        let (sig, meta) = ContainerMetadataSig::from_legacy_without_res2(&bytes).unwrap();
         let sig = sig.downcast_ref::<ContainerMetadataSig>().unwrap();
         assert_eq!(sig.res2(), None);
         assert_eq!(
@@ -535,7 +533,7 @@ mod tests {
     #[test]
     fn old_layout_single_min_flevel_without_res2_preserves_flevel() {
         let bytes = SAMPLE_SIG_WITH_MIN_FLEVEL_WITHOUT_RES2.into();
-        let (sig, meta) = ContainerMetadataSig::from_sigbytes(&bytes).unwrap();
+        let (sig, meta) = ContainerMetadataSig::from_legacy_without_res2(&bytes).unwrap();
         let sig = sig.downcast_ref::<ContainerMetadataSig>().unwrap();
         assert_eq!(sig.res2(), None);
         assert_eq!(
@@ -574,6 +572,22 @@ mod tests {
                 f_level: Some((99..).into()),
             }
         );
+    }
+
+    #[test]
+    fn res2_position_does_not_depend_on_its_contents() {
+        for value in ["70", "ignored-by-engine", ""] {
+            let bytes = SigBytes::from(format!("Example:CL_TYPE_ZIP:*:*:*:*:*:*:*:{value}:99"));
+            let (sig, meta) = ContainerMetadataSig::from_sigbytes(&bytes).unwrap();
+            assert_eq!(
+                sig.downcast_ref::<ContainerMetadataSig>()
+                    .unwrap()
+                    .res2_raw(),
+                Some(value)
+            );
+            assert_eq!(meta.f_level, Some((99..).into()));
+            assert_eq!(sig.to_sigbytes_with_meta(&meta).unwrap(), bytes);
+        }
     }
 
     #[test]

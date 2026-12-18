@@ -19,3 +19,11 @@ jobs:
         run: cargo build --verbose
       - name: Run tests
         run: cargo test --verbose
+      - name: Rustdoc with default features
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Rustdoc without default features
+        run: cargo doc --no-default-features --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings

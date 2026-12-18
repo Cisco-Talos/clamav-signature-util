@@ -33,10 +33,15 @@ use crate::{
     },
     util::Range,
 };
-use std::{fmt::Write, str};
+use std::{collections::HashSet, fmt::Write, str};
 use subsig::SubSig;
 use targetdesc::TargetDesc;
 use thiserror::Error;
+
+// ClamAV's readdb.h limits logical signatures to 64 subsignatures.
+const MAX_SUBSIGS: usize = 64;
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_SPLIT_WORK: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct LogicalSig {
@@ -86,6 +91,17 @@ pub enum ParseError {
     #[error("parsing TargetDesc field: {0}")]
     TargetDesc(#[from] TargetDescParseError),
 
+    #[error("logical signature exceeds the record size limit")]
+    RecordSizeLimit,
+
+    #[error(
+        "logical signature does not have the {expected} subsignatures named by its expression"
+    )]
+    SubsigCount { expected: usize },
+
+    #[error("logical signature exceeds the subsignature boundary search limit")]
+    SubsigSearchLimit,
+
     #[error("parsing subsig {0}: {1}")]
     SubSigParse(usize, SubSigParseError),
 }
@@ -131,8 +147,11 @@ impl FromSigBytes for LogicalSig {
         sb: SB,
     ) -> Result<(Box<dyn Signature>, super::SigMeta), FromSigBytesParseError> {
         let mut sigmeta = SigMeta::default();
-        let fields = tokenize_ldb_fields(sb.into().as_bytes());
-        let mut fields = fields.into_iter();
+        let bytes = sb.into().as_bytes();
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(ParseError::RecordSizeLimit.into());
+        }
+        let mut fields = bytes.splitn(4, |&byte| byte == b';');
 
         let name = str::from_utf8(fields.next().ok_or(FromSigBytesParseError::MissingName)?)
             .map_err(FromSigBytesParseError::NameNotUnicode)?
@@ -142,19 +161,15 @@ impl FromSigBytes for LogicalSig {
             .ok_or(ParseError::MissingTargetDesc)?
             .try_into()
             .map_err(ParseError::TargetDesc)?;
-        let expression = fields
+        let expression: Box<dyn expression::Element> = fields
             .next()
             .ok_or(ParseError::MissingExpression)?
             .try_into()
             .map_err(ParseError::LogExprParse)?;
-        let mut sub_sigs = vec![];
-        for (subsig_no, subsig_bytes) in fields.enumerate() {
-            let (modifier, subsig_bytes) = find_modifier(subsig_bytes);
-            sub_sigs.push(
-                subsig::parse_bytes(subsig_bytes, modifier)
-                    .map_err(|e| ParseError::SubSigParse(subsig_no, e))?,
-            );
-        }
+        let mut max_index = None;
+        max_subsig_index(expression.as_ref(), &mut max_index);
+        let expected = usize::from(max_index.ok_or(ParseError::MissingExpression)?) + 1;
+        let sub_sigs = parse_subsig_fields(fields.next().unwrap_or_default(), expected)?;
 
         if let Some(range) = target_desc.attrs.iter().find_map(|attr| match attr {
             TargetDescAttr::Engine(Range::Inclusive(range)) => Some(range),
@@ -258,34 +273,6 @@ fn find_modifier(haystack: &[u8]) -> (Option<SubSigModifier>, &[u8]) {
     (None, haystack)
 }
 
-fn tokenize_ldb_fields(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut fields = Vec::new();
-    let mut field_start = 0;
-
-    for (pos, &byte) in bytes.iter().enumerate() {
-        if byte == b';' {
-            fields.push(&bytes[field_start..pos]);
-            field_start = pos + 1;
-            if fields.len() == 3 {
-                if let Some(expected_count) = expected_subsig_count(fields[2]) {
-                    tokenize_subsig_fields(bytes, field_start, expected_count, &mut fields);
-                    return fields;
-                }
-            }
-        }
-    }
-
-    fields.push(&bytes[field_start..]);
-    fields
-}
-
-fn expected_subsig_count(expression: &[u8]) -> Option<usize> {
-    let expression = <Box<dyn expression::Element>>::try_from(expression).ok()?;
-    let mut max_index = None;
-    max_subsig_index(expression.as_ref(), &mut max_index);
-    max_index.map(|index| usize::from(index) + 1)
-}
-
 fn max_subsig_index(element: &dyn expression::Element, max_index: &mut Option<u8>) {
     if let Some(sig_index) = element.as_sig_index() {
         *max_index =
@@ -299,135 +286,109 @@ fn max_subsig_index(element: &dyn expression::Element, max_index: &mut Option<u8
     }
 }
 
-fn tokenize_subsig_fields<'a>(
-    bytes: &'a [u8],
-    field_start: usize,
-    expected_count: usize,
-    fields: &mut Vec<&'a [u8]>,
-) {
-    if expected_count == 0 {
-        return;
-    }
-
-    let mut subsig_fields = Vec::with_capacity(expected_count);
-    let mut failed_states = std::collections::HashSet::new();
-    if tokenize_valid_subsig_fields(
-        bytes,
-        field_start,
-        expected_count,
-        &mut subsig_fields,
-        &mut failed_states,
-    ) {
-        fields.extend(subsig_fields);
-        return;
-    }
-
-    tokenize_subsig_fields_by_semicolon(bytes, field_start, fields);
-}
-
-fn tokenize_valid_subsig_fields<'a>(
-    bytes: &'a [u8],
-    field_start: usize,
-    remaining_count: usize,
-    fields: &mut Vec<&'a [u8]>,
-    failed_states: &mut std::collections::HashSet<(usize, usize)>,
-) -> bool {
-    if failed_states.contains(&(field_start, remaining_count)) {
-        return false;
-    }
-
-    if remaining_count == 1 {
-        let field = &bytes[field_start..];
-        if is_valid_subsig_field(field) {
-            fields.push(field);
-            return true;
+fn parse_subsig_fields(bytes: &[u8], expected: usize) -> Result<Vec<Box<dyn SubSig>>, ParseError> {
+    // Most records only need a linear split. Reject an excess of valid
+    // fields before considering ambiguous separators within PCRE patterns.
+    let mut simple = Vec::with_capacity(expected);
+    let mut simple_error = None;
+    let mut excess = false;
+    for (index, field) in bytes.split(|&byte| byte == b';').enumerate() {
+        match parse_subsig(field) {
+            Ok(subsig) if index < expected => simple.push(subsig),
+            Ok(_) => excess = true,
+            Err(error) => {
+                simple_error = Some(ParseError::SubSigParse(index, error));
+                break;
+            }
         }
-        failed_states.insert((field_start, remaining_count));
-        return false;
+    }
+    if simple_error.is_none() {
+        return if !excess && simple.len() == expected {
+            Ok(simple)
+        } else {
+            Err(ParseError::SubsigCount { expected })
+        };
     }
 
-    for pos in semicolon_positions(bytes, field_start) {
-        let field = &bytes[field_start..pos];
-        if !is_valid_subsig_field(field) {
-            continue;
-        }
-
-        fields.push(field);
-        if tokenize_valid_subsig_fields(bytes, pos + 1, remaining_count - 1, fields, failed_states)
-        {
-            return true;
-        }
-        fields.pop();
-    }
-
-    failed_states.insert((field_start, remaining_count));
-    false
-}
-
-fn is_valid_subsig_field(field: &[u8]) -> bool {
-    let (modifier, subsig_bytes) = find_modifier(field);
-    subsig::parse_bytes(subsig_bytes, modifier).is_ok()
-}
-
-fn semicolon_positions(bytes: &[u8], start: usize) -> impl Iterator<Item = usize> + '_ {
-    bytes
+    // Some published records include unescaped slashes and semicolons in
+    // PCRE patterns. Try alternative splits only if a simple split failed.
+    let separators = bytes
         .iter()
         .enumerate()
-        .skip(start)
-        .filter_map(|(pos, byte)| (*byte == b';').then_some(pos))
+        .filter_map(|(pos, &byte)| (byte == b';').then_some(pos))
+        .collect();
+    let mut search = SubsigSplitSearch {
+        bytes,
+        separators,
+        failed: HashSet::new(),
+        remaining_work: MAX_SPLIT_WORK,
+    };
+    simple.clear();
+    if search.split(0, expected, &mut simple)? {
+        Ok(simple)
+    } else {
+        Err(simple_error.unwrap_or(ParseError::SubsigCount { expected }))
+    }
 }
 
-fn tokenize_subsig_fields_by_semicolon<'a>(
+fn parse_subsig(field: &[u8]) -> Result<Box<dyn SubSig>, SubSigParseError> {
+    let (modifier, bytes) = find_modifier(field);
+    subsig::parse_bytes(bytes, modifier)
+}
+
+struct SubsigSplitSearch<'a> {
     bytes: &'a [u8],
-    field_start: usize,
-    fields: &mut Vec<&'a [u8]>,
-) {
-    let mut field_start = field_start;
-    for pos in semicolon_positions(bytes, field_start) {
-        fields.push(&bytes[field_start..pos]);
-        field_start = pos + 1;
-    }
-    fields.push(&bytes[field_start..]);
+    separators: Vec<usize>,
+    failed: HashSet<(usize, usize)>,
+    remaining_work: usize,
 }
 
-/*
-impl TryFrom<&[u8]> for LogicalSig {
-    type Error = FromSigBytesParseError;
+impl SubsigSplitSearch<'_> {
+    fn candidate(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<Box<dyn SubSig>>, ParseError> {
+        // Charge both per-candidate overhead and every byte reparsed.
+        self.remaining_work = self
+            .remaining_work
+            .checked_sub(64 + end - start)
+            .ok_or(ParseError::SubsigSearchLimit)?;
+        Ok(parse_subsig(&self.bytes[start..end]).ok())
+    }
 
-    fn try_from(data: &[u8]) -> Result<Self, Self::Error> {
-        let mut fields = data.split(|b| *b == b';');
-
-        let name = str::from_utf8(fields.next().ok_or(FromSigBytesParseError::MissingName)?)
-            .map_err(FromSigBytesParseError::NameNotUnicode)?
-            .into();
-        let target_desc = fields
-            .next()
-            .ok_or(ParseError::MissingTargetDesc)?
-            .try_into()
-            .map_err(ParseError::TargetDesc)?;
-        let expression = fields
-            .next()
-            .ok_or(ParseError::MissingExpression)?
-            .try_into()
-            .map_err(ParseError::LogExprParse)?;
-        let mut sub_sigs = vec![];
-        for (subsig_no, subsig_bytes) in fields.enumerate() {
-            let (modifier, subsig_bytes) = find_modifier(subsig_bytes);
-            sub_sigs.push(
-                subsig::parse_bytes(subsig_bytes, modifier)
-                    .map_err(|e| ParseError::SubSigParse(subsig_no, e))?,
-            );
+    fn split(
+        &mut self,
+        start: usize,
+        remaining: usize,
+        fields: &mut Vec<Box<dyn SubSig>>,
+    ) -> Result<bool, ParseError> {
+        if self.failed.contains(&(start, remaining)) {
+            return Ok(false);
         }
-
-        Ok(Self {
-            name,
-            target_desc,
-            expression,
-            sub_sigs,
-        })
+        if remaining == 1 {
+            if let Some(field) = self.candidate(start, self.bytes.len())? {
+                fields.push(field);
+                return Ok(true);
+            }
+        } else {
+            let first = self.separators.partition_point(|&end| end < start);
+            let end_index = self.separators.len().saturating_sub(remaining - 2);
+            for index in first..end_index {
+                let end = self.separators[index];
+                if let Some(field) = self.candidate(start, end)? {
+                    fields.push(field);
+                    if self.split(end + 1, remaining - 1, fields)? {
+                        return Ok(true);
+                    }
+                    fields.pop();
+                }
+            }
+        }
+        self.failed.insert((start, remaining));
+        Ok(false)
     }
 }
-*/
 
 #[cfg(test)]
 mod tests {
@@ -451,6 +412,28 @@ mod tests {
         r#"6d73636f7265652e646c6c::w;"#,
         r#"EOF-32:0&1&2&3/\x00{24}[A-Za-z0-9+/=]{8}/"#
     );
+
+    #[test]
+    fn enforces_subsignature_count_and_search_budget() {
+        use crate::sigbytes::SigBytes;
+        let fields = ";4142".repeat(MAX_SUBSIGS);
+        let valid = SigBytes::from(format!("test;Target:0;63{fields}"));
+        assert!(LogicalSig::from_sigbytes(&valid).is_ok());
+        for line in [
+            format!("test;Target:0;63{fields};4142"),
+            format!("test;Target:0;64{fields};4142"),
+            "test;Target:0;1;4142".to_owned(),
+        ] {
+            assert!(LogicalSig::from_sigbytes(&SigBytes::from(line)).is_err());
+        }
+        let ambiguous = SigBytes::from(format!("test;Target:0;1;0/a{}", ";".repeat(5000)));
+        assert!(matches!(
+            LogicalSig::from_sigbytes(&ambiguous),
+            Err(FromSigBytesParseError::LogicalSig(
+                ParseError::SubsigSearchLimit
+            ))
+        ));
+    }
 
     #[test]
     fn full_sig() {
@@ -691,7 +674,7 @@ mod tests {
     fn validate_min_flevel() {
         // This signature contains a PCRE subsig, which should force a minimum
         // feature level of 81 per the `feature-level.txt` file.
-        let raw_sig = br"TestSig;Engine:80-255;0;/foobar/".into();
+        let raw_sig = br"TestSig;Engine:80-255;1;4142;0/foobar/".into();
         let (sig, sigmeta) = LogicalSig::from_sigbytes(&raw_sig).unwrap();
         assert_eq!(
             sig.validate(&sigmeta),

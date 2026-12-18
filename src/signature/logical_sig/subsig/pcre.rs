@@ -164,6 +164,17 @@ impl PCRESubSig {
         modifier: Option<SubSigModifier>,
         offset: Option<crate::signature::ext_sig::Offset>,
     ) -> Result<PCRESubSig, PCRESubSigParseError> {
+        let subsig = Self::parse_record(bytes, modifier, offset)?;
+        #[cfg(feature = "validate_regex")]
+        subsig.validate_regex()?;
+        Ok(subsig)
+    }
+
+    fn parse_record(
+        bytes: &[u8],
+        modifier: Option<SubSigModifier>,
+        offset: Option<crate::signature::ext_sig::Offset>,
+    ) -> Result<Self, PCRESubSigParseError> {
         // Due to escaping of slashes, we can't simply split on them
         let mut parts = bytes.splitn(2, |&b| b == b'/');
         let maybe_logexpr = parts.next().ok_or(PCRESubSigParseError::Empty)?;
@@ -183,34 +194,8 @@ impl PCRESubSig {
 
         let regexp =
             Match::from_pcre_subsig(parts.next().ok_or(PCRESubSigParseError::EmptyPattern)?)?;
-
-        #[cfg(feature = "validate_regex")]
-        {
-            // Validate using the regex crate, which is *not* PCRE-compatible
-            let mut regex = regex::RegexBuilder::new(&pattern);
-            for flag in &flags {
-                match flag {
-                    Flag::Global => (),
-                    Flag::Rolling => todo!(),
-                    Flag::Encompass => todo!(),
-                    Flag::PcreCaseless => {
-                        regex.case_insensitive(true);
-                    }
-                    Flag::PcreDotAll => {
-                        regex.dot_matches_new_line(true);
-                    }
-                    Flag::PcreMultiline => {
-                        regex.multi_line(true);
-                    }
-                    Flag::PcreExtended => todo!(),
-                    Flag::PcreAnchored => todo!(),
-                    Flag::PcreDollarEndOnly => todo!(),
-                    Flag::PcreUngreedy => {
-                        regex.swap_greed(true);
-                    }
-                };
-            }
-            regex.build()?;
+        if regexp.raw.is_empty() {
+            return Err(PCRESubSigParseError::EmptyPattern);
         }
 
         Ok(Self {
@@ -220,6 +205,51 @@ impl PCRESubSig {
             offset,
             modifier,
         })
+    }
+    #[cfg(feature = "validate_regex")]
+    fn validate_regex(&self) -> Result<(), PCRESubSigParseError> {
+        // Validate using the regex crate, which is *not* PCRE-compatible
+        let source = str::from_utf8(&self.regexp.raw).map_err(PCRESubSigParseError::NotUnicode)?;
+        let anchored;
+        let pattern = if self
+            .flags
+            .iter()
+            .any(|flag| matches!(flag, Flag::PcreAnchored))
+        {
+            anchored = format!(r"\A(?:{source})");
+            &anchored
+        } else {
+            source
+        };
+        let mut regex = regex::RegexBuilder::new(pattern);
+        for flag in &self.flags {
+            match flag {
+                // Search policy is handled by the engine. Rust regex
+                // already gives `$` end-only semantics without multiline.
+                Flag::Global
+                | Flag::Rolling
+                | Flag::Encompass
+                | Flag::PcreAnchored
+                | Flag::PcreDollarEndOnly => {}
+                Flag::PcreCaseless => {
+                    regex.case_insensitive(true);
+                }
+                Flag::PcreDotAll => {
+                    regex.dot_matches_new_line(true);
+                }
+                Flag::PcreMultiline => {
+                    regex.multi_line(true);
+                }
+                Flag::PcreExtended => {
+                    regex.ignore_whitespace(true);
+                }
+                Flag::PcreUngreedy => {
+                    regex.swap_greed(true);
+                }
+            }
+        }
+        regex.build()?;
+        Ok(())
     }
 }
 
@@ -256,13 +286,23 @@ mod tests {
     #[test]
     fn logical_expr() {
         let subsig_bytes = b"0&1&2/function\\s[a-z0-9]+\x28\x29\\s\x7B\\svar\\s[a-z0-9]+=(\"[0-9a-z]{300,400}\"\x2B\\s){10}/";
-        let _sig = PCRESubSig::from_bytes(subsig_bytes, None, None).unwrap();
+        let _sig = PCRESubSig::parse_record(subsig_bytes, None, None).unwrap();
+    }
+
+    #[cfg(feature = "validate_regex")]
+    #[test]
+    fn optional_validation_checks_the_rust_regex_subset() {
+        assert!(PCRESubSig::from_bytes(b"0/a b+/igreAxEmU", None, None).is_ok());
+        assert!(matches!(
+            PCRESubSig::from_bytes(SAMPLE_SIG.as_bytes(), None, None),
+            Err(super::PCRESubSigParseError::CompileRegex(_))
+        ));
     }
 
     #[test]
     fn export() {
         let bytes = SAMPLE_SIG.as_bytes();
-        let sig = PCRESubSig::from_bytes(bytes, None, None).unwrap();
+        let sig = PCRESubSig::parse_record(bytes, None, None).unwrap();
         let _ = sig.trigger_expr().operation();
         assert!(sig.offset().is_none());
         assert!(sig.modifier().is_none());

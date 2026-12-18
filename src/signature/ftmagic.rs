@@ -111,6 +111,15 @@ pub enum FTMagicParseError {
 }
 
 impl Signature for FTMagicSig {
+    fn append_sigbytes_with_meta(
+        &self,
+        bytes: &mut crate::sigbytes::SigBytes,
+        sigmeta: &crate::signature::SigMeta,
+    ) -> Result<(), crate::signature::ToSigBytesError> {
+        self.append_sigbytes(bytes)?;
+        sigmeta.append_flevel_suffix(bytes)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -367,7 +376,7 @@ mod tests {
             offset,
             Some(Offset::Normal(OffsetPos::Absolute(0)))
         ));
-        assert!(!bodysig.patterns().is_empty());
+        assert_ne!(bodysig.patterns(), []);
     }
 
     #[test]
